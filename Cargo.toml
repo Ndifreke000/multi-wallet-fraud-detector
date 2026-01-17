@@ -1,0 +1,70 @@
+[package]
+name = "sybil-detection-engine"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Web framework
+axum = "0.7"
+tokio = { version = "1.35", features = ["full"] }
+tower = "0.4"
+tower-http = { version = "0.5", features = ["cors", "trace"] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Database
+sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "postgres", "sqlite"] }
+duckdb = "1.1"  # Updated to latest version
+
+# Data processing
+polars = { version = "0.44", features = ["lazy", "parquet", "csv"] }
+ndarray = "0.15"
+
+# Graph analysis
+petgraph = "0.6"
+
+# ML
+linfa = "0.7"
+linfa-clustering = "0.7"
+smartcore = "0.3"
+
+# Blockchain
+ethers = { version = "2.0", features = ["ws", "rustls"] }
+alloy = { version = "0.1", features = ["rpc-types", "providers"] }
+
+# Caching
+redis = { version = "0.24", features = ["tokio-comp", "connection-manager"] }
+
+# Utilities
+anyhow = "1.0"
+thiserror = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dotenv = "0.15"
+chrono = { version = "0.4.38", features = ["serde"] }
+uuid = { version = "1.6", features = ["v4", "serde"] }
+
+# Async
+async-trait = "0.1"
+futures = "0.3"
+
+# Config
+config = "0.14"
+
+[dev-dependencies]
+criterion = "0.5"
+tempfile = "3.8"
+
+[[bin]]
+name = "api-server"
+path = "src/bin/api_server.rs"
+
+[[bin]]
+name = "ingest"
+path = "src/bin/ingest.rs"
+
+[[bin]]
+name = "analyze"
+path = "src/bin/analyze.rs"

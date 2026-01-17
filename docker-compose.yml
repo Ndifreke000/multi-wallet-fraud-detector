@@ -1,0 +1,28 @@
+version: '3.8'
+
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+
+  api:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - LINEA_RPC_URL=https://rpc.linea.build
+      - DATABASE_PATH=/data/sybil_detection.duckdb
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    volumes:
+      - ./data:/data
+    depends_on:
+      - redis
+    command: /usr/local/bin/api-server
+
+volumes:
+  redis_data:
