@@ -1,203 +1,217 @@
-use crate::models::*;
-use anyhow::Result;
+//! Turns raw transactions into seven numbers for each wallet.
+
+use crate::{models::*, Config};
 use chrono::{DateTime, Utc};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-pub struct FeatureEngine;
+/// Everything the analysis needs to know about one wallet.
+#[derive(Debug, Clone, Default)]
+pub struct WalletActivity {
+    /// Times of the transactions it sent, oldest first.
+    pub times: Vec<DateTime<Utc>>,
+    pub volume_eth: f64,
+    /// Wallets that sent it plain ETH.
+    pub funders: HashSet<String>,
+    /// Contracts it called.
+    pub contracts: HashSet<String>,
+}
 
-impl FeatureEngine {
-    /// Compute transaction timing entropy (regularity vs automation)
-    /// Higher entropy = more random/human-like, Lower = bot-like patterns
-    pub fn compute_tx_timing_entropy(tx_timestamps: &[DateTime<Utc>]) -> f64 {
-        if tx_timestamps.len() < 2 {
-            return 0.0;
+pub type Activity = BTreeMap<String, WalletActivity>;
+
+/// Group transactions by sender and work out who funded each one.
+///
+/// Three things are left out because they would link strangers: wallets with too
+/// few transactions to judge, senders that fund a very large number of wallets
+/// (exchanges and faucets), and contracts that more than half of the wallets use.
+pub fn collect(transactions: &[Transaction], config: &Config) -> Activity {
+    let mut wallets = Activity::new();
+    for tx in transactions {
+        let w = wallets.entry(tx.from_address.clone()).or_default();
+        w.times.push(tx.block_time);
+        w.volume_eth += tx.value_eth;
+        if let (true, Some(to)) = (tx.is_contract_call, &tx.to_address) {
+            w.contracts.insert(to.clone());
         }
-
-        let mut intervals: Vec<i64> = tx_timestamps
-            .windows(2)
-            .map(|w| (w[1] - w[0]).num_seconds())
-            .collect();
-
-        intervals.sort_unstable();
-
-        // Calculate Shannon entropy of interval distribution
-        let mut interval_counts: HashMap<i64, usize> = HashMap::new();
-        for &interval in &intervals {
-            *interval_counts.entry(interval).or_insert(0) += 1;
-        }
-
-        let total = intervals.len() as f64;
-        let entropy: f64 = interval_counts
-            .values()
-            .map(|&count| {
-                let p = count as f64 / total;
-                -p * p.log2()
-            })
-            .sum();
-
-        entropy
     }
+    wallets.retain(|_, w| w.times.len() >= config.min_transactions.max(1));
 
-    /// Compute funding source similarity (shared origin detection)
-    /// Returns score 0-1 indicating how similar funding sources are
-    pub fn compute_funding_similarity(
-        wallet_funding_sources: &HashMap<String, Vec<String>>,
-        wallet_address: &str,
-    ) -> f64 {
-        let sources = match wallet_funding_sources.get(wallet_address) {
-            Some(s) => s,
-            None => return 0.0,
-        };
-
-        if sources.is_empty() {
-            return 0.0;
-        }
-
-        let source_set: HashSet<_> = sources.iter().collect();
-        let mut max_similarity = 0.0;
-
-        // Compare with all other wallets
-        for (other_wallet, other_sources) in wallet_funding_sources.iter() {
-            if other_wallet == wallet_address {
-                continue;
-            }
-
-            let other_set: HashSet<_> = other_sources.iter().collect();
-            let intersection = source_set.intersection(&other_set).count();
-            let union = source_set.union(&other_set).count();
-
-            if union > 0 {
-                let jaccard = intersection as f64 / union as f64;
-                max_similarity = max_similarity.max(jaccard);
+    let mut funded: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for tx in transactions {
+        if let Some(to) = &tx.to_address {
+            if !tx.is_contract_call && tx.value_eth > 0.0 && *to != tx.from_address {
+                funded.entry(&tx.from_address).or_default().insert(to);
             }
         }
-
-        max_similarity
     }
-
-    /// Compute contract interaction overlap ratio
-    pub fn compute_contract_overlap(
-        wallet_contracts: &HashMap<String, Vec<String>>,
-        wallet_address: &str,
-    ) -> f64 {
-        let contracts = match wallet_contracts.get(wallet_address) {
-            Some(c) => c,
-            None => return 0.0,
-        };
-
-        if contracts.is_empty() {
-            return 0.0;
+    for (funder, targets) in funded {
+        if targets.len() > config.max_funder_wallets {
+            continue;
         }
-
-        let contract_set: HashSet<_> = contracts.iter().collect();
-        let mut overlap_scores = Vec::new();
-
-        for (other_wallet, other_contracts) in wallet_contracts.iter() {
-            if other_wallet == wallet_address {
-                continue;
-            }
-
-            let other_set: HashSet<_> = other_contracts.iter().collect();
-            let intersection = contract_set.intersection(&other_set).count();
-            let min_size = contract_set.len().min(other_set.len());
-
-            if min_size > 0 {
-                overlap_scores.push(intersection as f64 / min_size as f64);
+        for target in targets {
+            if let Some(w) = wallets.get_mut(target) {
+                w.funders.insert(funder.to_string());
             }
         }
-
-        if overlap_scores.is_empty() {
-            0.0
-        } else {
-            overlap_scores.iter().sum::<f64>() / overlap_scores.len() as f64
-        }
     }
 
-    /// Compute average transaction interval
-    pub fn compute_avg_tx_interval(tx_timestamps: &[DateTime<Utc>]) -> f64 {
-        if tx_timestamps.len() < 2 {
-            return 0.0;
-        }
-
-        let intervals: Vec<i64> = tx_timestamps
-            .windows(2)
-            .map(|w| (w[1] - w[0]).num_seconds())
-            .collect();
-
-        intervals.iter().sum::<i64>() as f64 / intervals.len() as f64
-    }
-
-    /// Compute burstiness score (temporal burst patterns)
-    /// Higher score = more bursty behavior (suspicious)
-    pub fn compute_burstiness(tx_timestamps: &[DateTime<Utc>]) -> f64 {
-        if tx_timestamps.len() < 3 {
-            return 0.0;
-        }
-
-        let intervals: Vec<i64> = tx_timestamps
-            .windows(2)
-            .map(|w| (w[1] - w[0]).num_seconds())
-            .collect();
-
-        let mean = intervals.iter().sum::<i64>() as f64 / intervals.len() as f64;
-        let variance = intervals
-            .iter()
-            .map(|&x| {
-                let diff = x as f64 - mean;
-                diff * diff
-            })
-            .sum::<f64>()
-            / intervals.len() as f64;
-
-        let std_dev = variance.sqrt();
-
-        if mean == 0.0 {
-            return 0.0;
-        }
-
-        // Coefficient of variation as burstiness measure
-        std_dev / mean
-    }
-
-    /// Compute wallet age vs activity mismatch
-    /// High mismatch = new wallet with high activity (suspicious)
-    pub fn compute_activity_mismatch(
-        wallet_age_days: i64,
-        tx_count: i64,
-        volume: f64,
-    ) -> f64 {
-        if wallet_age_days == 0 {
-            return 1.0; // Maximum mismatch
-        }
-
-        let activity_rate = (tx_count as f64 + volume.log10().max(0.0)) / wallet_age_days as f64;
-        
-        // Normalize to 0-1 range (higher = more suspicious)
-        (activity_rate / 10.0).min(1.0)
-    }
-
-    /// Build complete feature set for a wallet
-    pub fn build_wallet_features(
-        wallet_address: &str,
-        tx_timestamps: &[DateTime<Utc>],
-        funding_sources: &HashMap<String, Vec<String>>,
-        contracts: &HashMap<String, Vec<String>>,
-        wallet_age_days: i64,
-        tx_count: i64,
-        volume: f64,
-    ) -> WalletFeatures {
-        WalletFeatures {
-            wallet_address: wallet_address.to_string(),
-            tx_timing_entropy: Self::compute_tx_timing_entropy(tx_timestamps),
-            funding_source_similarity: Self::compute_funding_similarity(funding_sources, wallet_address),
-            contract_interaction_overlap: Self::compute_contract_overlap(contracts, wallet_address),
-            avg_tx_interval: Self::compute_avg_tx_interval(tx_timestamps),
-            burstiness_score: Self::compute_burstiness(tx_timestamps),
-            wallet_age_days,
-            activity_mismatch: Self::compute_activity_mismatch(wallet_age_days, tx_count, volume),
-            computed_at: Utc::now(),
+    let mut users: HashMap<String, usize> = HashMap::new();
+    for w in wallets.values() {
+        for c in &w.contracts {
+            *users.entry(c.clone()).or_default() += 1;
         }
     }
+    let total = wallets.len();
+    for w in wallets.values_mut() {
+        w.times.sort_unstable();
+        if total >= 10 {
+            w.contracts.retain(|c| users[c] * 2 <= total);
+        }
+    }
+    wallets
+}
+
+fn intervals(times: &[DateTime<Utc>]) -> Vec<i64> {
+    times
+        .windows(2)
+        .map(|w| (w[1] - w[0]).num_seconds())
+        .collect()
+}
+
+/// Shannon entropy of the gaps between transactions, in bits.
+pub fn timing_entropy(times: &[DateTime<Utc>]) -> f64 {
+    let gaps = intervals(times);
+    let mut counts: HashMap<i64, usize> = HashMap::new();
+    for g in &gaps {
+        *counts.entry(*g).or_default() += 1;
+    }
+    let total = gaps.len() as f64;
+    let entropy: f64 = counts
+        .values()
+        .map(|&c| {
+            let p = c as f64 / total;
+            -p * p.log2()
+        })
+        .sum();
+    entropy.max(0.0)
+}
+
+pub fn average_interval(times: &[DateTime<Utc>]) -> f64 {
+    let gaps = intervals(times);
+    if gaps.is_empty() {
+        return 0.0;
+    }
+    gaps.iter().sum::<i64>() as f64 / gaps.len() as f64
+}
+
+/// Standard deviation of the gaps divided by their average.
+pub fn burstiness(times: &[DateTime<Utc>]) -> f64 {
+    let gaps = intervals(times);
+    let mean = average_interval(times);
+    if gaps.len() < 2 || mean == 0.0 {
+        return 0.0;
+    }
+    let variance = gaps.iter().map(|&g| (g as f64 - mean).powi(2)).sum::<f64>() / gaps.len() as f64;
+    variance.sqrt() / mean
+}
+
+/// 0 to 1. High when a wallet does a lot in a short life.
+/// Ten transactions a day or more gives 1.
+pub fn activity_mismatch(age_days: i64, tx_count: usize, volume_eth: f64) -> f64 {
+    let size = if volume_eth > 1.0 {
+        volume_eth.log10()
+    } else {
+        0.0
+    };
+    ((tx_count as f64 + size) / age_days.max(1) as f64 / 10.0).min(1.0)
+}
+
+/// Shared items divided by all items.
+pub fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    let shared = a.intersection(b).count();
+    let all = a.len() + b.len() - shared;
+    if all == 0 {
+        0.0
+    } else {
+        shared as f64 / all as f64
+    }
+}
+
+/// Shared items divided by the size of the smaller set.
+pub fn overlap(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    let smaller = a.len().min(b.len());
+    if smaller == 0 {
+        0.0
+    } else {
+        a.intersection(b).count() as f64 / smaller as f64
+    }
+}
+
+/// For each item, the wallets that have it.
+pub fn index_by<'a>(
+    wallets: &'a Activity,
+    items: impl Fn(&'a WalletActivity) -> &'a HashSet<String>,
+) -> HashMap<&'a str, Vec<&'a str>> {
+    let mut index: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (address, w) in wallets {
+        for item in items(w) {
+            index.entry(item).or_default().push(address);
+        }
+    }
+    index
+}
+
+/// Other wallets that share at least one item with this one.
+fn neighbours<'a>(
+    own: &HashSet<String>,
+    index: &HashMap<&'a str, Vec<&'a str>>,
+    me: &str,
+) -> HashSet<&'a str> {
+    own.iter()
+        .filter_map(|item| index.get(item.as_str()))
+        .flatten()
+        .copied()
+        .filter(|w| *w != me)
+        .collect()
+}
+
+pub fn compute(wallets: &Activity) -> Vec<WalletFeatures> {
+    let by_funder = index_by(wallets, |w| &w.funders);
+    let by_contract = index_by(wallets, |w| &w.contracts);
+    let now = Utc::now();
+
+    wallets
+        .iter()
+        .map(|(address, w)| {
+            let funding = neighbours(&w.funders, &by_funder, address)
+                .into_iter()
+                .map(|o| jaccard(&w.funders, &wallets[o].funders))
+                .fold(0.0, f64::max);
+
+            let mut closest: Vec<f64> = neighbours(&w.contracts, &by_contract, address)
+                .into_iter()
+                .map(|o| overlap(&w.contracts, &wallets[o].contracts))
+                .collect();
+            closest.sort_by(|a, b| b.total_cmp(a));
+            closest.truncate(5);
+            let contracts = closest.iter().sum::<f64>() / 5.0;
+
+            let age = match (w.times.first(), w.times.last()) {
+                (Some(a), Some(b)) => (*b - *a).num_days(),
+                _ => 0,
+            };
+            WalletFeatures {
+                wallet_address: address.clone(),
+                tx_timing_entropy: timing_entropy(&w.times),
+                funding_source_similarity: funding,
+                contract_interaction_overlap: contracts,
+                avg_tx_interval: average_interval(&w.times),
+                burstiness_score: burstiness(&w.times),
+                wallet_age_days: age,
+                activity_mismatch: activity_mismatch(age, w.times.len(), w.volume_eth),
+                computed_at: now,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -205,31 +219,75 @@ mod tests {
     use super::*;
     use chrono::Duration;
 
-    #[test]
-    fn test_tx_timing_entropy() {
-        let base = Utc::now();
-        let timestamps = vec![
-            base,
-            base + Duration::seconds(60),
-            base + Duration::seconds(120),
-            base + Duration::seconds(180),
-        ];
+    fn at(seconds: &[i64]) -> Vec<DateTime<Utc>> {
+        let base = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        seconds
+            .iter()
+            .map(|s| base + Duration::seconds(*s))
+            .collect()
+    }
 
-        let entropy = FeatureEngine::compute_tx_timing_entropy(&timestamps);
-        assert!(entropy >= 0.0);
+    fn set(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
-    fn test_burstiness() {
-        let base = Utc::now();
-        let timestamps = vec![
-            base,
-            base + Duration::seconds(1),
-            base + Duration::seconds(2),
-            base + Duration::seconds(1000),
-        ];
+    fn a_clockwork_wallet_has_no_entropy() {
+        assert_eq!(timing_entropy(&at(&[0, 60, 120, 180])), 0.0);
+        assert_eq!(timing_entropy(&at(&[0, 10, 50, 200, 1000])), 2.0);
+        assert_eq!(average_interval(&at(&[0, 60, 120])), 60.0);
+    }
 
-        let burstiness = FeatureEngine::compute_burstiness(&timestamps);
-        assert!(burstiness > 0.0);
+    #[test]
+    fn burstiness_is_zero_for_even_gaps_and_high_for_a_long_wait() {
+        assert_eq!(burstiness(&at(&[0, 60, 120, 180])), 0.0);
+        assert!(burstiness(&at(&[0, 1, 2, 3, 4, 5, 10_000])) > 2.0);
+    }
+
+    #[test]
+    fn similarity_measures() {
+        assert_eq!(jaccard(&set(&["1", "2", "3"]), &set(&["1", "2", "4"])), 0.5);
+        assert_eq!(overlap(&set(&["1"]), &set(&["1", "2", "3", "4"])), 1.0);
+        assert_eq!(jaccard(&set(&[]), &set(&[])), 0.0);
+    }
+
+    #[test]
+    fn a_same_day_wallet_is_judged_on_what_it_did() {
+        assert!(activity_mismatch(0, 3, 0.1) < 0.5);
+        assert_eq!(activity_mismatch(0, 40, 0.1), 1.0);
+        assert!(activity_mismatch(300, 40, 5.0) < 0.05);
+    }
+
+    fn tx(n: usize, from: &str, to: &str, value: f64, call: bool) -> Transaction {
+        Transaction {
+            tx_hash: format!("0x{n}"),
+            block_time: at(&[n as i64 * 60])[0],
+            from_address: from.into(),
+            to_address: Some(to.into()),
+            value_eth: value,
+            is_contract_call: call,
+        }
+    }
+
+    #[test]
+    fn an_exchange_does_not_link_its_customers() {
+        let mut txs = Vec::new();
+        for i in 0..6 {
+            txs.push(tx(txs.len(), "exchange", &format!("w{i}"), 1.0, false));
+            txs.push(tx(txs.len(), &format!("w{i}"), "shop", 0.0, true));
+        }
+        let mut config = Config {
+            min_transactions: 1,
+            ..Config::default()
+        };
+        assert_eq!(collect(&txs, &config)["w0"].funders.len(), 1);
+        config.max_funder_wallets = 5;
+        assert!(collect(&txs, &config)["w0"].funders.is_empty());
+    }
+
+    #[test]
+    fn quiet_wallets_are_left_out() {
+        let txs = vec![tx(0, "a", "shop", 0.0, true)];
+        assert!(collect(&txs, &Config::default()).is_empty());
     }
 }

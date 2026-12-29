@@ -1,139 +1,80 @@
-use crate::cache::CacheManager;
-use crate::db::Database;
-use crate::models::*;
+use crate::{db::Database, models::*};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    response::{IntoResponse, Json},
+    response::{IntoResponse, Json, Response},
     routing::get,
     Router,
 };
-use serde_json::json;
-use std::sync::Arc;
+use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
-use tracing::info;
 
-#[derive(Clone)]
-pub struct AppState {
-    pub db: Arc<Database>,
-    pub cache: Arc<CacheManager>,
-}
-
-pub fn create_router(state: AppState) -> Router {
+/// Read only, so any page may call it.
+pub fn create_router(db: Database) -> Router {
     Router::new()
-        .route("/health", get(health_check))
-        .route("/wallet/:address", get(get_wallet_analysis))
-        .route("/cluster/:cluster_id", get(get_cluster_analysis))
-        .route("/protocol/summary", get(get_protocol_summary))
+        .route("/health", get(health))
+        .route("/wallet/{address}", get(wallet))
+        .route("/cluster/{cluster_id}", get(cluster))
+        .route("/protocol/summary", get(summary))
         .layer(CorsLayer::permissive())
-        .with_state(state)
+        .with_state(db)
 }
 
-async fn health_check() -> impl IntoResponse {
-    Json(json!({
-        "status": "healthy",
-        "service": "sybil-detection-engine",
-        "version": env!("CARGO_PKG_VERSION")
-    }))
+async fn health() -> Json<Value> {
+    Json(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}))
 }
 
-async fn get_wallet_analysis(
-    State(state): State<AppState>,
+async fn wallet(
+    State(db): State<Database>,
     Path(address): Path<String>,
 ) -> Result<Json<WalletAnalysis>, AppError> {
-    info!("Fetching wallet analysis for: {}", address);
-
-    // Check cache first
-    let cache_key = CacheManager::wallet_key(&address);
-    if let Ok(Some(cached)) = state.cache.get::<WalletAnalysis>(&cache_key) {
-        info!("Cache hit for wallet: {}", address);
-        return Ok(Json(cached));
-    }
-
-    // Query database
-    let analysis = state
-        .db
-        .get_wallet_analysis(&address)?
-        .ok_or_else(|| AppError::NotFound(format!("Wallet {} not found", address)))?;
-
-    // Cache result
-    let _ = state.cache.set(&cache_key, &analysis);
-
-    Ok(Json(analysis))
+    db.wallet(&address)
+        .await?
+        .map(Json)
+        .ok_or(AppError::NotFound("wallet"))
 }
 
-async fn get_cluster_analysis(
-    State(state): State<AppState>,
-    Path(cluster_id): Path<String>,
+async fn cluster(
+    State(db): State<Database>,
+    Path(id): Path<String>,
 ) -> Result<Json<ClusterAnalysis>, AppError> {
-    info!("Fetching cluster analysis for: {}", cluster_id);
-
-    // Check cache first
-    let cache_key = CacheManager::cluster_key(&cluster_id);
-    if let Ok(Some(cached)) = state.cache.get::<ClusterAnalysis>(&cache_key) {
-        info!("Cache hit for cluster: {}", cluster_id);
-        return Ok(Json(cached));
-    }
-
-    // Query database
-    let analysis = state
-        .db
-        .get_cluster_analysis(&cluster_id)?
-        .ok_or_else(|| AppError::NotFound(format!("Cluster {} not found", cluster_id)))?;
-
-    // Cache result
-    let _ = state.cache.set(&cache_key, &analysis);
-
-    Ok(Json(analysis))
+    db.cluster(&id)
+        .await?
+        .map(Json)
+        .ok_or(AppError::NotFound("cluster"))
 }
 
-async fn get_protocol_summary(
-    State(state): State<AppState>,
-) -> Result<Json<ProtocolSummary>, AppError> {
-    info!("Fetching protocol summary");
-
-    // Check cache first
-    let cache_key = CacheManager::protocol_summary_key();
-    if let Ok(Some(cached)) = state.cache.get::<ProtocolSummary>(&cache_key) {
-        info!("Cache hit for protocol summary");
-        return Ok(Json(cached));
-    }
-
-    // Query database
-    let summary = state.db.get_protocol_summary()?;
-
-    // Cache result
-    let _ = state.cache.set(&cache_key, &summary);
-
-    Ok(Json(summary))
+async fn summary(State(db): State<Database>) -> Result<Json<ProtocolSummary>, AppError> {
+    Ok(Json(db.summary().await?))
 }
 
-#[derive(Debug)]
 pub enum AppError {
-    Database(anyhow::Error),
-    NotFound(String),
+    Internal(anyhow::Error),
+    NotFound(&'static str),
 }
 
 impl IntoResponse for AppError {
-    fn into_response(self) -> axum::response::Response {
+    fn into_response(self) -> Response {
         let (status, message) = match self {
-            AppError::Database(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Database error: {}", err),
+            AppError::NotFound(what) => (
+                StatusCode::NOT_FOUND,
+                format!("This {what} has not been scored"),
             ),
-            AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+            AppError::Internal(e) => {
+                // The details go to the log, not to the caller.
+                tracing::error!("{e:#}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Something went wrong".to_string(),
+                )
+            }
         };
-
-        let body = Json(json!({
-            "error": message,
-        }));
-
-        (status, body).into_response()
+        (status, Json(json!({"error": message}))).into_response()
     }
 }
 
 impl From<anyhow::Error> for AppError {
-    fn from(err: anyhow::Error) -> Self {
-        AppError::Database(err)
+    fn from(e: anyhow::Error) -> Self {
+        AppError::Internal(e)
     }
 }

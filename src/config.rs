@@ -1,61 +1,82 @@
-use serde::{Deserialize, Serialize};
-use std::env;
+use anyhow::{Context, Result};
+use std::{env, str::FromStr};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Config {
-    pub linea_rpc_url: String,
-    pub linea_rpc_wss: String,
-    pub linea_backup_rpc: String,
+    /// Linea endpoints, tried in order.
+    pub rpc_urls: Vec<String>,
     pub database_path: String,
-    pub redis_host: String,
-    pub redis_port: u16,
-    pub cache_ttl: u64,
-    pub min_cluster_size: usize,
-    pub anomaly_threshold: f64,
-    pub risk_high_threshold: f64,
-    pub risk_medium_threshold: f64,
     pub api_host: String,
     pub api_port: u16,
+    /// Wallets that sent fewer transactions than this are not scored.
+    pub min_transactions: usize,
+    pub min_cluster_size: usize,
+    /// A link weaker than this does not join two wallets into a group.
+    pub link_threshold: f64,
+    /// A sender that funds more wallets than this is treated as an exchange or
+    /// a faucet, not as proof that the wallets belong together.
+    pub max_funder_wallets: usize,
+    pub risk_high_threshold: f64,
+    pub risk_medium_threshold: f64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            rpc_urls: vec![
+                "https://rpc.linea.build".into(),
+                "https://linea-rpc.publicnode.com".into(),
+                "https://1rpc.io/linea".into(),
+            ],
+            database_path: "./data/sybil.db".into(),
+            api_host: "127.0.0.1".into(),
+            api_port: 8080,
+            min_transactions: 3,
+            min_cluster_size: 3,
+            link_threshold: 0.5,
+            max_funder_wallets: 200,
+            risk_high_threshold: 70.0,
+            risk_medium_threshold: 40.0,
+        }
+    }
+}
+
+fn read<T: FromStr>(name: &str, default: T) -> Result<T>
+where
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    match env::var(name) {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse()
+            .with_context(|| format!("{name} is not valid: {v}")),
+        _ => Ok(default),
+    }
 }
 
 impl Config {
-    pub fn from_env() -> anyhow::Result<Self> {
-        dotenv::dotenv().ok();
-
+    pub fn from_env() -> Result<Self> {
+        dotenvy::dotenv().ok();
+        let d = Config::default();
+        let rpc_urls = match env::var("LINEA_RPC_URLS") {
+            Ok(v) if !v.trim().is_empty() => v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            _ => d.rpc_urls,
+        };
         Ok(Config {
-            linea_rpc_url: env::var("LINEA_RPC_URL")
-                .unwrap_or_else(|_| "https://rpc.linea.build".to_string()),
-            linea_rpc_wss: env::var("LINEA_RPC_WSS")
-                .unwrap_or_else(|_| "wss://linea-rpc.publicnode.com".to_string()),
-            linea_backup_rpc: env::var("LINEA_BACKUP_RPC")
-                .unwrap_or_else(|_| "https://1rpc.io/linea".to_string()),
-            database_path: env::var("DATABASE_PATH")
-                .unwrap_or_else(|_| "./data/sybil_detection.duckdb".to_string()),
-            redis_host: env::var("REDIS_HOST")
-                .unwrap_or_else(|_| "localhost".to_string()),
-            redis_port: env::var("REDIS_PORT")
-                .unwrap_or_else(|_| "6379".to_string())
-                .parse()?,
-            cache_ttl: env::var("CACHE_TTL")
-                .unwrap_or_else(|_| "3600".to_string())
-                .parse()?,
-            min_cluster_size: env::var("MIN_CLUSTER_SIZE")
-                .unwrap_or_else(|_| "3".to_string())
-                .parse()?,
-            anomaly_threshold: env::var("ANOMALY_THRESHOLD")
-                .unwrap_or_else(|_| "0.7".to_string())
-                .parse()?,
-            risk_high_threshold: env::var("RISK_HIGH_THRESHOLD")
-                .unwrap_or_else(|_| "70.0".to_string())
-                .parse()?,
-            risk_medium_threshold: env::var("RISK_MEDIUM_THRESHOLD")
-                .unwrap_or_else(|_| "40.0".to_string())
-                .parse()?,
-            api_host: env::var("API_HOST")
-                .unwrap_or_else(|_| "0.0.0.0".to_string()),
-            api_port: env::var("API_PORT")
-                .unwrap_or_else(|_| "8080".to_string())
-                .parse()?,
+            rpc_urls,
+            database_path: read("DATABASE_PATH", d.database_path)?,
+            api_host: read("API_HOST", d.api_host)?,
+            api_port: read("API_PORT", d.api_port)?,
+            min_transactions: read("MIN_TRANSACTIONS", d.min_transactions)?,
+            min_cluster_size: read("MIN_CLUSTER_SIZE", d.min_cluster_size)?,
+            link_threshold: read("LINK_THRESHOLD", d.link_threshold)?,
+            max_funder_wallets: read("MAX_FUNDER_WALLETS", d.max_funder_wallets)?,
+            risk_high_threshold: read("RISK_HIGH_THRESHOLD", d.risk_high_threshold)?,
+            risk_medium_threshold: read("RISK_MEDIUM_THRESHOLD", d.risk_medium_threshold)?,
         })
     }
 }

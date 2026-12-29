@@ -1,100 +1,75 @@
-use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
-use sybil_detection_engine::{config::Config, db::Database, ingest::DataIngester};
-use std::sync::Arc;
-use tracing::info;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use anyhow::{ensure, Context, Result};
+use clap::{Parser, Subcommand};
+use std::{fs::File, sync::Arc};
+use sybil_detection_engine::{db::Database, ingest::read_csv, rpc::LineaClient, Config};
 
+/// Load transactions into the database.
 #[derive(Parser)]
-#[command(name = "ingest")]
-#[command(about = "Ingest on-chain data from Linea blockchain")]
 struct Cli {
-    /// Data source type
-    #[arg(short, long, value_enum)]
-    source: DataSource,
-
-    /// Input file path (for dune/csv sources)
-    #[arg(short, long)]
-    file: Option<String>,
-
-    /// Start block (for RPC source)
-    #[arg(long)]
-    start_block: Option<u64>,
-
-    /// End block (for RPC source)
-    #[arg(long)]
-    end_block: Option<u64>,
+    #[command(subcommand)]
+    source: Source,
 }
 
-#[derive(Clone, ValueEnum)]
-enum DataSource {
-    Dune,
-    Csv,
-    Rpc,
+#[derive(Subcommand)]
+enum Source {
+    /// Read a CSV file, such as a Dune export.
+    Csv { file: String },
+    /// Read blocks straight from Linea.
+    Rpc {
+        /// First block. Leave it out to read the newest blocks.
+        #[arg(long)]
+        start: Option<u64>,
+        /// How many blocks to read.
+        #[arg(long, default_value_t = 200)]
+        blocks: u64,
+    },
 }
+
+const STEP: u64 = 25;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize tracing
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "sybil_detection_engine=info".into()),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .init();
-
+    tracing_subscriber::fmt().with_env_filter(filter()).init();
     let cli = Cli::parse();
     let config = Config::from_env()?;
+    let db = Database::open(&config.database_path).await?;
 
-    info!("Starting data ingestion from Linea blockchain");
-    info!("Primary Linea RPC: {}", config.linea_rpc_url);
-    info!("Backup Linea RPC: {}", config.linea_backup_rpc);
-
-    // Initialize database
-    let db = Arc::new(Database::new(&config.database_path)?);
-    
-    // Create ingester with Linea RPC endpoints
-    let ingester = DataIngester::with_backup(
-        config.linea_rpc_url.clone(),
-        config.linea_backup_rpc.clone(),
-    );
-
+    let (mut read, mut added) = (0, 0);
     match cli.source {
-        DataSource::Dune => {
-            let file = cli.file.context("--file required for dune source")?;
-            info!("Ingesting from Dune export: {}", file);
-            
-            let activities = ingester.ingest_from_parquet(&file)?;
-            info!("Loaded {} wallet activities from Dune", activities.len());
-
-            // TODO: Store activities in database
-            info!("Ingestion complete");
+        Source::Csv { file } => {
+            let source = File::open(&file).with_context(|| format!("cannot open {file}"))?;
+            let transactions = read_csv(source).with_context(|| format!("cannot read {file}"))?;
+            read = transactions.len();
+            added = db.insert_transactions(&transactions).await?;
         }
-        DataSource::Csv => {
-            let file = cli.file.context("--file required for csv source")?;
-            info!("Ingesting from CSV: {}", file);
-            
-            let activities = ingester.ingest_from_csv(&file)?;
-            info!("Loaded {} wallet activities from CSV", activities.len());
-
-            // TODO: Store activities in database
-            info!("Ingestion complete");
-        }
-        DataSource::Rpc => {
-            let start = cli.start_block.context("--start-block required for rpc source")?;
-            let end = cli.end_block.context("--end-block required for rpc source")?;
-            
-            info!("Ingesting from Linea RPC: blocks {} to {}", start, end);
-            info!("This will index transactions directly from Linea blockchain");
-            
-            let activities = ingester.ingest_from_rpc(start, end).await?;
-            info!("Loaded {} wallet activities from Linea RPC", activities.len());
-
-            // TODO: Store activities in database
-            info!("Ingestion complete");
+        Source::Rpc { start, blocks } => {
+            ensure!(blocks > 0, "--blocks must be at least 1");
+            let client = Arc::new(LineaClient::connect(&config.rpc_urls).await?);
+            let start = match start {
+                Some(n) => n,
+                None => (client.latest_block().await? + 1).saturating_sub(blocks),
+            };
+            let end = start + blocks - 1;
+            println!("Reading blocks {start} to {end}");
+            let mut missed = Vec::new();
+            // Saved in small steps, so stopping early keeps what was read.
+            for first in (start..=end).step_by(STEP as usize) {
+                let last = (first + STEP - 1).min(end);
+                let mut range = client.range(first, last).await;
+                read += range.transactions.len();
+                added += db.insert_transactions(&range.transactions).await?;
+                missed.append(&mut range.missed);
+                println!("  up to block {last}: {read} transactions");
+            }
+            if !missed.is_empty() {
+                println!("Not read: {} blocks {missed:?}", missed.len());
+            }
         }
     }
-
+    println!("Read {read} transactions, {added} of them new");
     Ok(())
+}
+
+fn filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())
 }

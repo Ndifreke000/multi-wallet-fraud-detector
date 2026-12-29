@@ -1,56 +1,16 @@
-.PHONY: build run test clean docker-up docker-down ingest analyze
+.PHONY: demo test run lint
 
-build:
-	cargo build --release
-
-run:
-	cargo run --release --bin api-server
+# Load the made-up sample and score it
+demo:
+	cargo run --bin ingest -- csv examples/sample_transactions.csv
+	cargo run --bin analyze
 
 test:
 	cargo test
 
-clean:
-	cargo clean
-	rm -rf data/*.duckdb
-
-docker-up:
-	docker-compose up -d
-
-docker-down:
-	docker-compose down
-
-docker-build:
-	docker-compose build
-
-# Data ingestion examples
-ingest-dune:
-	cargo run --release --bin ingest -- --source dune --file data/transactions.parquet
-
-ingest-csv:
-	cargo run --release --bin ingest -- --source csv --file data/wallet_activity.csv
-
-ingest-rpc:
-	cargo run --release --bin ingest -- --source rpc --start-block 1000000 --end-block 1001000
-
-# Analysis pipeline
-analyze:
-	cargo run --release --bin analyze
-
-analyze-features:
-	cargo run --release --bin analyze -- --stage features
-
-analyze-clustering:
-	cargo run --release --bin analyze -- --stage clustering
-
-analyze-scoring:
-	cargo run --release --bin analyze -- --stage scoring
-
-# Development
-dev:
-	cargo watch -x 'run --bin api-server'
-
-fmt:
-	cargo fmt
+run:
+	cargo run --release --bin api-server
 
 lint:
-	cargo clippy -- -D warnings
+	cargo fmt --check
+	cargo clippy --all-targets -- -D warnings

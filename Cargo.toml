@@ -1,61 +1,29 @@
 [package]
 name = "sybil-detection-engine"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+license = "MIT"
+description = "Finds linked and automated wallets on Linea and explains every score"
 
 [dependencies]
-# Web framework
-axum = "0.7"
-tokio = { version = "1.35", features = ["full"] }
-tower = "0.4"
-tower-http = { version = "0.5", features = ["cors", "trace"] }
-
-# Serialization
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-
-# Database
-sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "postgres", "sqlite"] }
-duckdb = "1.1"  # Updated to latest version
-
-# Data processing
-polars = { version = "0.44", features = ["lazy", "parquet", "csv"] }
-ndarray = "0.15"
-
-# Graph analysis
-petgraph = "0.6"
-
-# ML
-linfa = "0.7"
-linfa-clustering = "0.7"
-smartcore = "0.3"
-
-# Blockchain
-ethers = { version = "2.0", features = ["ws", "rustls"] }
-alloy = { version = "0.1", features = ["rpc-types", "providers"] }
-
-# Caching
-redis = { version = "0.24", features = ["tokio-comp", "connection-manager"] }
-
-# Utilities
-anyhow = "1.0"
-thiserror = "1.0"
+anyhow = "1"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+dotenvy = "0.15"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal"] }
+tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-dotenv = "0.15"
-chrono = { version = "0.4.38", features = ["serde"] }
-uuid = { version = "1.6", features = ["v4", "serde"] }
-
-# Async
-async-trait = "0.1"
-futures = "0.3"
-
-# Config
-config = "0.14"
 
 [dev-dependencies]
-criterion = "0.5"
-tempfile = "3.8"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 
 [[bin]]
 name = "api-server"

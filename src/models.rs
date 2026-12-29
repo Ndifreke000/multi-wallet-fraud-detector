@@ -1,25 +1,30 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WalletActivity {
-    pub wallet_address: String,
-    pub block_time: DateTime<Utc>,
+/// One transaction as it appears on chain.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Transaction {
     pub tx_hash: String,
-    pub tx_count: i64,
-    pub active_days: i64,
-    pub contracts_interacted: i64,
-    pub volume: f64,
+    pub block_time: DateTime<Utc>,
+    pub from_address: String,
+    /// Empty when the transaction creates a contract.
+    pub to_address: Option<String>,
+    pub value_eth: f64,
+    pub is_contract_call: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalletFeatures {
     pub wallet_address: String,
+    /// How varied the gaps between transactions are. 0 means every gap is the same.
     pub tx_timing_entropy: f64,
+    /// 0 to 1. How closely the funders match those of the most similar wallet.
     pub funding_source_similarity: f64,
+    /// 0 to 1. Average contract overlap with the five most similar wallets.
     pub contract_interaction_overlap: f64,
     pub avg_tx_interval: f64,
     pub burstiness_score: f64,
+    /// Days between the first and last transaction in the loaded data.
     pub wallet_age_days: i64,
     pub activity_mismatch: f64,
     pub computed_at: DateTime<Utc>,
@@ -41,7 +46,6 @@ pub struct WalletCluster {
     pub wallet_address: String,
     pub cluster_size: usize,
     pub internal_density: f64,
-    pub detected_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,14 +57,31 @@ pub struct WalletRiskScore {
     pub risk_label: RiskLabel,
     pub top_signals: Vec<RiskSignal>,
     pub cluster_id: Option<String>,
-    pub scored_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RiskLabel {
     Low,
     Medium,
     High,
+}
+
+impl RiskLabel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RiskLabel::Low => "Low",
+            RiskLabel::Medium => "Medium",
+            RiskLabel::High => "High",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "High" => RiskLabel::High,
+            "Medium" => RiskLabel::Medium,
+            _ => RiskLabel::Low,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,14 +118,17 @@ pub struct ProtocolSummary {
     pub medium_risk_percentage: f64,
     pub low_risk_percentage: f64,
     pub total_clusters: usize,
-    pub estimated_incentive_leakage: f64,
-    pub abuse_trend: Vec<AbuseTrendPoint>,
-    pub last_updated: DateTime<Utc>,
+    /// ETH sent by high risk wallets. An upper bound on what they took part in,
+    /// not a measured loss.
+    pub high_risk_volume_eth: f64,
+    /// One point for each time the analysis was run, oldest first.
+    pub history: Vec<RunPoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AbuseTrendPoint {
-    pub date: DateTime<Utc>,
+pub struct RunPoint {
+    pub run_at: DateTime<Utc>,
+    pub wallets: usize,
     pub high_risk_count: usize,
     pub cluster_count: usize,
     pub avg_sybil_score: f64,

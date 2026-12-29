@@ -1,172 +1,171 @@
-/// Linea RPC endpoint management with automatic failover
-use anyhow::Result;
-use ethers::prelude::*;
-use std::time::Duration;
+//! Reads blocks from Linea, moving to the next endpoint when one fails.
+
+use crate::models::Transaction;
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::DateTime;
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 
-/// Linea RPC endpoint configuration
-#[derive(Debug, Clone)]
-pub struct LineaRpcConfig {
-    pub primary: String,
-    pub backup: String,
-    pub wss: String,
+const LINEA_CHAIN_ID: u64 = 59144;
+const ROUNDS: u32 = 3;
+
+pub struct LineaClient {
+    http: reqwest::Client,
+    urls: Vec<String>,
 }
 
-impl LineaRpcConfig {
-    /// Create from environment or use defaults
-    pub fn from_env() -> Self {
-        Self {
-            primary: std::env::var("LINEA_RPC_URL")
-                .unwrap_or_else(|_| "https://rpc.linea.build".to_string()),
-            backup: std::env::var("LINEA_BACKUP_RPC")
-                .unwrap_or_else(|_| "https://1rpc.io/linea".to_string()),
-            wss: std::env::var("LINEA_RPC_WSS")
-                .unwrap_or_else(|_| "wss://linea-rpc.publicnode.com".to_string()),
-        }
-    }
-
-    /// Get all available Linea RPC endpoints
-    pub fn all_endpoints() -> Vec<String> {
-        vec![
-            "https://rpc.linea.build".to_string(),
-            "https://linea-rpc.publicnode.com".to_string(),
-            "https://1rpc.io/linea".to_string(),
-            "https://linea.drpc.org".to_string(),
-            "https://linea.api.pocket.network".to_string(),
-        ]
-    }
+pub struct BlockRange {
+    pub transactions: Vec<Transaction>,
+    /// Blocks that could not be read from any endpoint.
+    pub missed: Vec<u64>,
 }
 
-/// Linea RPC provider with automatic failover
-pub struct LineaRpcProvider {
-    config: LineaRpcConfig,
-    current_provider: Option<Provider<Http>>,
+fn hex(v: &Value) -> Result<u128> {
+    let s = v.as_str().context("expected a hex number")?;
+    Ok(u128::from_str_radix(s.trim_start_matches("0x"), 16)?)
 }
 
-impl LineaRpcProvider {
-    pub fn new(config: LineaRpcConfig) -> Self {
-        Self {
-            config,
-            current_provider: None,
+async fn ask(http: &reqwest::Client, url: &str, method: &str, params: Value) -> Result<Value> {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let reply: Value = http
+        .post(url)
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    if let Some(e) = reply.get("error") {
+        bail!("{e}");
+    }
+    Ok(reply["result"].clone())
+}
+
+impl LineaClient {
+    /// Keeps only the endpoints that answer and are really Linea.
+    pub async fn connect(urls: &[String]) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()?;
+        let mut good = Vec::new();
+        for url in urls {
+            match ask(&http, url, "eth_chainId", json!([]))
+                .await
+                .and_then(|v| hex(&v))
+            {
+                Ok(id) if id == LINEA_CHAIN_ID as u128 => good.push(url.clone()),
+                Ok(id) => warn!("{url} is chain {id}, not Linea. Skipped."),
+                Err(e) => warn!("{url} did not answer: {e}"),
+            }
         }
+        if good.is_empty() {
+            bail!("no Linea endpoint answered");
+        }
+        info!("reading Linea from {}", good.join(", "));
+        Ok(LineaClient { http, urls: good })
     }
 
-    /// Get or create HTTP provider with failover
-    pub async fn get_provider(&mut self) -> Result<&Provider<Http>> {
-        if self.current_provider.is_none() {
-            self.connect().await?;
-        }
-        Ok(self.current_provider.as_ref().unwrap())
-    }
-
-    /// Connect to Linea RPC with failover
-    async fn connect(&mut self) -> Result<()> {
-        // Try primary endpoint
-        match self.try_connect(&self.config.primary).await {
-            Ok(provider) => {
-                info!("Connected to Linea primary RPC: {}", self.config.primary);
-                self.current_provider = Some(provider);
-                return Ok(());
-            }
-            Err(e) => {
-                warn!("Primary Linea RPC failed: {}", e);
-            }
-        }
-
-        // Try backup endpoint
-        match self.try_connect(&self.config.backup).await {
-            Ok(provider) => {
-                info!("Connected to Linea backup RPC: {}", self.config.backup);
-                self.current_provider = Some(provider);
-                return Ok(());
-            }
-            Err(e) => {
-                warn!("Backup Linea RPC failed: {}", e);
-            }
-        }
-
-        // Try all other endpoints
-        for endpoint in LineaRpcConfig::all_endpoints() {
-            if endpoint == self.config.primary || endpoint == self.config.backup {
-                continue;
-            }
-
-            match self.try_connect(&endpoint).await {
-                Ok(provider) => {
-                    info!("Connected to Linea RPC: {}", endpoint);
-                    self.current_provider = Some(provider);
-                    return Ok(());
-                }
-                Err(e) => {
-                    warn!("Linea RPC {} failed: {}", endpoint, e);
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let mut last = anyhow!("no endpoint");
+        for round in 0..ROUNDS {
+            for url in &self.urls {
+                match ask(&self.http, url, method, params.clone()).await {
+                    Ok(v) => return Ok(v),
+                    Err(e) => last = e,
                 }
             }
+            tokio::time::sleep(Duration::from_millis(500 << round)).await;
         }
-
-        Err(anyhow::anyhow!("All Linea RPC endpoints failed"))
+        Err(last)
     }
 
-    /// Try to connect to a specific endpoint
-    async fn try_connect(&self, url: &str) -> Result<Provider<Http>> {
-        let provider = Provider::<Http>::try_from(url)?
-            .interval(Duration::from_millis(2000));
-
-        // Test connection by getting chain ID (Linea = 59144)
-        let chain_id = provider.get_chainid().await?;
-        if chain_id.as_u64() != 59144 {
-            return Err(anyhow::anyhow!(
-                "Wrong chain ID: expected 59144 (Linea), got {}",
-                chain_id
-            ));
-        }
-
-        Ok(provider)
+    pub async fn latest_block(&self) -> Result<u64> {
+        Ok(hex(&self.call("eth_blockNumber", json!([])).await?)? as u64)
     }
 
-    /// Reconnect if current provider fails
-    pub async fn reconnect(&mut self) -> Result<()> {
-        self.current_provider = None;
-        self.connect().await
+    async fn block(&self, number: u64) -> Result<Vec<Transaction>> {
+        let block = self
+            .call(
+                "eth_getBlockByNumber",
+                json!([format!("0x{number:x}"), true]),
+            )
+            .await?;
+        if block.is_null() {
+            bail!("block {number} does not exist");
+        }
+        parse_block(&block)
+    }
+
+    /// Reads eight blocks at a time.
+    pub async fn range(self: &Arc<Self>, start: u64, end: u64) -> BlockRange {
+        let (mut tasks, mut next) = (JoinSet::new(), start);
+        let mut out = BlockRange {
+            transactions: Vec::new(),
+            missed: Vec::new(),
+        };
+        loop {
+            while tasks.len() < 8 && next <= end {
+                let (client, n) = (self.clone(), next);
+                tasks.spawn(async move { (n, client.block(n).await) });
+                next += 1;
+            }
+            match tasks.join_next().await {
+                Some(Ok((_, Ok(mut found)))) => out.transactions.append(&mut found),
+                Some(Ok((n, Err(e)))) => {
+                    warn!("block {n} was not read: {e}");
+                    out.missed.push(n);
+                }
+                Some(Err(e)) => warn!("a block reader stopped: {e}"),
+                None => break,
+            }
+        }
+        out.missed.sort_unstable();
+        out
     }
 }
 
-/// Test Linea RPC connectivity
-pub async fn test_linea_rpc(url: &str) -> Result<bool> {
-    let provider = Provider::<Http>::try_from(url)?;
-    
-    // Test by getting latest block number
-    match tokio::time::timeout(Duration::from_secs(5), provider.get_block_number()).await {
-        Ok(Ok(block_num)) => {
-            info!("Linea RPC {} is healthy (block: {})", url, block_num);
-            Ok(true)
-        }
-        Ok(Err(e)) => {
-            warn!("Linea RPC {} error: {}", url, e);
-            Ok(false)
-        }
-        Err(_) => {
-            warn!("Linea RPC {} timeout", url);
-            Ok(false)
-        }
-    }
+pub fn parse_block(block: &Value) -> Result<Vec<Transaction>> {
+    let seconds = hex(&block["timestamp"])? as i64;
+    let block_time = DateTime::from_timestamp(seconds, 0).context("bad block time")?;
+    block["transactions"]
+        .as_array()
+        .context("block has no transaction list")?
+        .iter()
+        .map(|t| {
+            let text = |k: &str| t[k].as_str().map(str::to_lowercase);
+            Ok(Transaction {
+                tx_hash: text("hash").context("transaction has no hash")?,
+                block_time,
+                from_address: text("from").context("transaction has no sender")?,
+                to_address: text("to"),
+                value_eth: hex(&t["value"])? as f64 / 1e18,
+                is_contract_call: t["input"].as_str().is_some_and(|i| i.len() > 2),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_linea_rpc_config() {
-        let config = LineaRpcConfig::from_env();
-        assert!(!config.primary.is_empty());
-        assert!(!config.backup.is_empty());
-        assert!(!config.wss.is_empty());
+    #[test]
+    fn a_block_becomes_transactions() {
+        let block = json!({"timestamp": "0x65f00000", "transactions": [
+            {"hash": "0xAB", "from": "0xC1", "to": "0xC2", "value": "0xde0b6b3a7640000", "input": "0x"},
+            {"hash": "0xAC", "from": "0xC1", "to": null, "value": "0x0", "input": "0x6080"}]});
+        let found = parse_block(&block).unwrap();
+        assert_eq!(found[0].value_eth, 1.0);
+        assert_eq!(found[0].from_address, "0xc1");
+        assert!(!found[0].is_contract_call);
+        assert_eq!(found[1].to_address, None);
+        assert!(found[1].is_contract_call);
     }
 
-    #[tokio::test]
-    async fn test_all_endpoints() {
-        let endpoints = LineaRpcConfig::all_endpoints();
-        assert!(endpoints.len() >= 5);
-        assert!(endpoints.iter().any(|e| e.contains("linea")));
+    #[test]
+    fn a_broken_block_is_an_error() {
+        assert!(parse_block(&json!({"timestamp": "zz"})).is_err());
     }
 }

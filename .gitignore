@@ -1,7 +1,6 @@
 # Rust
 /target/
 **/*.rs.bk
-Cargo.lock
 
 # Environment
 .env
@@ -9,8 +8,10 @@ Cargo.lock
 # Data
 /data/
 *.duckdb
+*.db
 *.parquet
 *.csv
+!/examples/sample_transactions.csv
 
 # IDE
 .vscode/

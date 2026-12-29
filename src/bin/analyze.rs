@@ -1,28 +1,20 @@
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
-use sybil_detection_engine::{
-    config::Config,
-    db::Database,
-    features::FeatureEngine,
-    graph::GraphAnalyzer,
-    ml::AnomalyDetector,
-    scoring::RiskScorer,
-};
-use std::sync::Arc;
-use tracing::info;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use sybil_detection_engine::{db::Database, pipeline, Config, RiskLabel};
 
+/// Score every wallet in the database.
 #[derive(Parser)]
-#[command(name = "analyze")]
-#[command(about = "Run Sybil detection analysis pipeline")]
 struct Cli {
-    /// Analysis stage to run (default: all)
-    #[arg(short, long, value_enum)]
-    stage: Option<AnalysisStage>,
+    /// Run one stage only.
+    #[arg(short, long, value_enum, default_value = "all")]
+    stage: Stage,
+    /// How many of the riskiest wallets to print.
+    #[arg(short, long, default_value_t = 10)]
+    top: usize,
 }
 
-#[derive(Clone, ValueEnum)]
-enum AnalysisStage {
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Stage {
     Features,
     Clustering,
     Scoring,
@@ -31,83 +23,45 @@ enum AnalysisStage {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize tracing
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "sybil_detection_engine=info".into()),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .init();
-
     let cli = Cli::parse();
     let config = Config::from_env()?;
+    let db = Database::open(&config.database_path).await?;
+    let wants = |s| cli.stage == s || cli.stage == Stage::All;
 
-    info!("Starting Sybil detection analysis");
-
-    // Initialize database
-    let db = Arc::new(Database::new(&config.database_path)?);
-
-    let stage = cli.stage.unwrap_or(AnalysisStage::All);
-
-    match stage {
-        AnalysisStage::Features => {
-            run_feature_computation(&db, &config).await?;
-        }
-        AnalysisStage::Clustering => {
-            run_clustering(&db, &config).await?;
-        }
-        AnalysisStage::Scoring => {
-            run_scoring(&db, &config).await?;
-        }
-        AnalysisStage::All => {
-            run_feature_computation(&db, &config).await?;
-            run_clustering(&db, &config).await?;
-            run_scoring(&db, &config).await?;
+    if wants(Stage::Features) {
+        let n = pipeline::run_features(&db, &config).await?;
+        println!(
+            "Measured {n} wallets with at least {} transactions",
+            config.min_transactions
+        );
+    }
+    if wants(Stage::Clustering) {
+        println!(
+            "Found {} linked groups",
+            pipeline::run_clustering(&db, &config).await?
+        );
+    }
+    if wants(Stage::Scoring) {
+        let mut scores = pipeline::run_scoring(&db, &config).await?;
+        let count = |l| scores.iter().filter(|s| s.risk_label == l).count();
+        println!(
+            "Risk: {} high, {} medium, {} low\n",
+            count(RiskLabel::High),
+            count(RiskLabel::Medium),
+            count(RiskLabel::Low)
+        );
+        scores.sort_by(|a, b| b.sybil_score.total_cmp(&a.sybil_score));
+        for s in scores.iter().take(cli.top) {
+            println!(
+                "{:>5.1}  {:<6}  {}",
+                s.sybil_score,
+                s.risk_label.as_str(),
+                s.wallet_address
+            );
+            for signal in &s.top_signals {
+                println!("         - {}", signal.explanation);
+            }
         }
     }
-
-    info!("Analysis complete");
-    Ok(())
-}
-
-async fn run_feature_computation(db: &Arc<Database>, config: &Config) -> Result<()> {
-    info!("Computing wallet features...");
-    
-    // TODO: Load wallet activities from database
-    // TODO: Compute features using FeatureEngine
-    // TODO: Store features in database
-    
-    info!("Feature computation complete");
-    Ok(())
-}
-
-async fn run_clustering(db: &Arc<Database>, config: &Config) -> Result<()> {
-    info!("Running graph clustering...");
-    
-    let mut graph = GraphAnalyzer::new();
-    
-    // TODO: Load wallet edges from database
-    // TODO: Build graph
-    // TODO: Detect clusters
-    // TODO: Store clusters in database
-    
-    info!("Clustering complete");
-    Ok(())
-}
-
-async fn run_scoring(db: &Arc<Database>, config: &Config) -> Result<()> {
-    info!("Computing risk scores...");
-    
-    let detector = AnomalyDetector::new(config.anomaly_threshold);
-    let scorer = RiskScorer::new(config.risk_high_threshold, config.risk_medium_threshold);
-    
-    // TODO: Load features from database
-    // TODO: Compute anomaly scores
-    // TODO: Load clusters from database
-    // TODO: Compute risk scores
-    // TODO: Store scores in database
-    
-    info!("Risk scoring complete");
     Ok(())
 }

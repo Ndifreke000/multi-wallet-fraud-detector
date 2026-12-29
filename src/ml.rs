@@ -1,232 +1,168 @@
-use crate::models::*;
-use anyhow::Result;
-use ndarray::{Array1, Array2};
-use std::collections::HashMap;
+//! Measures how unusual a wallet is compared with all the others.
+//!
+//! This is a statistical test, not a trained model. For each feature it counts
+//! how many standard deviations a wallet sits from the average, and only in the
+//! direction that looks automated. A careful, slow, old wallet is unusual too,
+//! but that is not a reason to suspect it.
 
-pub struct AnomalyDetector {
-    threshold: f64,
+use crate::models::*;
+
+const N: usize = 7;
+
+/// Name, and +1 if a high value is suspicious or -1 if a low one is.
+const FEATURES: [(&str, f64); N] = [
+    ("tx_timing_entropy", -1.0),
+    ("funding_source_similarity", 1.0),
+    ("contract_interaction_overlap", 1.0),
+    ("avg_tx_interval", -1.0),
+    ("burstiness_score", 1.0),
+    ("wallet_age_days", -1.0),
+    ("activity_mismatch", 1.0),
+];
+
+fn values(f: &WalletFeatures) -> [f64; N] {
+    [
+        f.tx_timing_entropy,
+        f.funding_source_similarity,
+        f.contract_interaction_overlap,
+        f.avg_tx_interval.max(1.0).log10(),
+        f.burstiness_score,
+        (f.wallet_age_days.max(1) as f64).log10(),
+        f.activity_mismatch,
+    ]
 }
 
-impl AnomalyDetector {
-    pub fn new(threshold: f64) -> Self {
-        AnomalyDetector { threshold }
-    }
+/// The average and spread of each feature.
+pub struct Baseline {
+    mean: [f64; N],
+    std: [f64; N],
+}
 
-    /// Compute anomaly scores using Isolation Forest-like approach
-    /// Returns map of wallet_address -> anomaly_score (0-1)
-    pub fn detect_anomalies(&self, features: &[WalletFeatures]) -> HashMap<String, f64> {
-        if features.is_empty() {
-            return HashMap::new();
-        }
-
-        // Build feature matrix
-        let n_samples = features.len();
-        let feature_matrix = self.build_feature_matrix(features);
-
-        // Compute anomaly scores using statistical approach
-        let scores = self.compute_statistical_anomaly_scores(&feature_matrix);
-
-        // Map back to wallet addresses
-        features
-            .iter()
-            .zip(scores.iter())
-            .map(|(f, &score)| (f.wallet_address.clone(), score))
-            .collect()
-    }
-
-    fn build_feature_matrix(&self, features: &[WalletFeatures]) -> Array2<f64> {
-        let n_samples = features.len();
-        let n_features = 7; // Number of features we're using
-
-        let mut matrix = Array2::zeros((n_samples, n_features));
-
-        for (i, f) in features.iter().enumerate() {
-            matrix[[i, 0]] = f.tx_timing_entropy;
-            matrix[[i, 1]] = f.funding_source_similarity;
-            matrix[[i, 2]] = f.contract_interaction_overlap;
-            matrix[[i, 3]] = f.avg_tx_interval.log10().max(0.0);
-            matrix[[i, 4]] = f.burstiness_score;
-            matrix[[i, 5]] = (f.wallet_age_days as f64).log10().max(0.0);
-            matrix[[i, 6]] = f.activity_mismatch;
-        }
-
-        matrix
-    }
-
-    fn compute_statistical_anomaly_scores(&self, matrix: &Array2<f64>) -> Vec<f64> {
-        let n_samples = matrix.nrows();
-        let n_features = matrix.ncols();
-
-        // Compute mean and std for each feature
-        let mut means = Vec::new();
-        let mut stds = Vec::new();
-
-        for j in 0..n_features {
-            let column = matrix.column(j);
-            let mean = column.sum() / n_samples as f64;
-            let variance = column.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / n_samples as f64;
-            let std = variance.sqrt().max(1e-10);
-
-            means.push(mean);
-            stds.push(std);
-        }
-
-        // Compute anomaly score for each sample (Mahalanobis-like distance)
-        let mut scores = Vec::new();
-
-        for i in 0..n_samples {
-            let mut distance = 0.0;
-
-            for j in 0..n_features {
-                let value = matrix[[i, j]];
-                let z_score = (value - means[j]) / stds[j];
-                distance += z_score.powi(2);
+impl Baseline {
+    pub fn fit(all: &[WalletFeatures]) -> Self {
+        let n = all.len().max(1) as f64;
+        let (mut mean, mut std) = ([0.0; N], [0.0; N]);
+        for f in all {
+            for (m, v) in mean.iter_mut().zip(values(f)) {
+                *m += v / n;
             }
-
-            // Normalize to 0-1 range using sigmoid
-            let score = 1.0 / (1.0 + (-distance / n_features as f64).exp());
-            scores.push(score);
         }
-
-        scores
+        for f in all {
+            for ((s, m), v) in std.iter_mut().zip(mean).zip(values(f)) {
+                *s += (v - m).powi(2) / n;
+            }
+        }
+        Baseline {
+            mean,
+            std: std.map(f64::sqrt),
+        }
     }
 
-    /// Identify top contributing features for anomaly
-    pub fn explain_anomaly(
-        &self,
-        features: &WalletFeatures,
-        all_features: &[WalletFeatures],
-    ) -> Vec<RiskSignal> {
-        let feature_matrix = self.build_feature_matrix(all_features);
-        let n_features = feature_matrix.ncols();
+    /// Standard deviations towards the suspicious side, 0 if on the other side.
+    fn suspicion(&self, f: &WalletFeatures) -> [f64; N] {
+        let v = values(f);
+        std::array::from_fn(|i| {
+            if self.std[i] < 1e-9 {
+                0.0
+            } else {
+                ((v[i] - self.mean[i]) / self.std[i] * FEATURES[i].1).max(0.0)
+            }
+        })
+    }
 
-        // Compute feature means and stds
-        let mut feature_stats = Vec::new();
-        for j in 0..n_features {
-            let column = feature_matrix.column(j);
-            let mean = column.sum() / column.len() as f64;
-            let variance = column.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / column.len() as f64;
-            let std = variance.sqrt().max(1e-10);
-            feature_stats.push((mean, std));
-        }
+    /// 0 for a wallet that is average or better on everything, rising towards 1.
+    pub fn anomaly_score(&self, f: &WalletFeatures) -> f64 {
+        let distance = self.suspicion(f).iter().map(|z| z * z).sum::<f64>() / N as f64;
+        2.0 / (1.0 + (-distance).exp()) - 1.0
+    }
 
-        // Compute z-scores for this wallet
-        let feature_values = vec![
-            ("tx_timing_entropy", features.tx_timing_entropy),
-            ("funding_source_similarity", features.funding_source_similarity),
-            ("contract_interaction_overlap", features.contract_interaction_overlap),
-            ("avg_tx_interval", features.avg_tx_interval.log10().max(0.0)),
-            ("burstiness_score", features.burstiness_score),
-            ("wallet_age_days", (features.wallet_age_days as f64).log10().max(0.0)),
-            ("activity_mismatch", features.activity_mismatch),
+    /// Features more than one standard deviation out, strongest first.
+    pub fn unusual(&self, f: &WalletFeatures) -> Vec<RiskSignal> {
+        let v = values(f);
+        let raw = [
+            f.tx_timing_entropy,
+            f.funding_source_similarity,
+            f.contract_interaction_overlap,
+            f.avg_tx_interval,
+            f.burstiness_score,
+            f.wallet_age_days as f64,
+            f.activity_mismatch,
         ];
-
-        let mut signals: Vec<RiskSignal> = feature_values
+        let mut found: Vec<RiskSignal> = self
+            .suspicion(f)
             .iter()
             .enumerate()
-            .map(|(i, (name, value))| {
-                let (mean, std) = feature_stats[i];
-                let z_score = (value - mean) / std;
-                let contribution = z_score.abs();
-
-                let explanation = self.generate_explanation(name, *value, z_score);
-
-                RiskSignal {
-                    signal_name: name.to_string(),
-                    signal_value: *value,
-                    contribution,
-                    explanation,
-                }
+            .filter(|(_, z)| **z > 1.0)
+            .map(|(i, z)| RiskSignal {
+                signal_name: FEATURES[i].0.into(),
+                signal_value: raw[i],
+                // Kept below 1 so a plain warning sign always ranks first.
+                contribution: (z / 10.0).min(0.99) * 0.5,
+                explanation: format!(
+                    "{} is {:.1} standard deviations {} than the average wallet",
+                    describe(FEATURES[i].0),
+                    z,
+                    if v[i] > self.mean[i] {
+                        "higher"
+                    } else {
+                        "lower"
+                    }
+                ),
             })
             .collect();
-
-        // Sort by contribution and take top 3
-        signals.sort_by(|a, b| b.contribution.partial_cmp(&a.contribution).unwrap());
-        signals.truncate(3);
-
-        signals
+        found.sort_by(|a, b| b.contribution.total_cmp(&a.contribution));
+        found
     }
+}
 
-    fn generate_explanation(&self, feature_name: &str, value: f64, z_score: f64) -> String {
-        let deviation = if z_score > 0.0 { "higher" } else { "lower" };
-        
-        match feature_name {
-            "tx_timing_entropy" => {
-                if z_score < -1.0 {
-                    format!("Very low transaction timing entropy ({:.2}) indicates automated/bot-like behavior", value)
-                } else {
-                    format!("Transaction timing entropy is {}", deviation)
-                }
-            }
-            "funding_source_similarity" => {
-                if z_score > 1.0 {
-                    format!("High funding source similarity ({:.2}) with other wallets suggests coordinated funding", value)
-                } else {
-                    format!("Funding source similarity is {}", deviation)
-                }
-            }
-            "contract_interaction_overlap" => {
-                if z_score > 1.0 {
-                    format!("High contract overlap ({:.2}) indicates coordinated interaction patterns", value)
-                } else {
-                    format!("Contract interaction overlap is {}", deviation)
-                }
-            }
-            "burstiness_score" => {
-                if z_score > 1.0 {
-                    format!("High burstiness score ({:.2}) shows suspicious temporal clustering of transactions", value)
-                } else {
-                    format!("Transaction burstiness is {}", deviation)
-                }
-            }
-            "activity_mismatch" => {
-                if z_score > 1.0 {
-                    format!("High activity mismatch ({:.2}) - new wallet with unusually high activity", value)
-                } else {
-                    format!("Activity vs age ratio is {}", deviation)
-                }
-            }
-            _ => format!("{} is {} than average ({:.2})", feature_name, deviation, value),
-        }
+fn describe(name: &str) -> &'static str {
+    match name {
+        "tx_timing_entropy" => "Variety in the gaps between transactions",
+        "funding_source_similarity" => "Match with another wallet's funders",
+        "contract_interaction_overlap" => "Overlap in contracts used",
+        "avg_tx_interval" => "Average gap between transactions",
+        "burstiness_score" => "Burstiness",
+        "wallet_age_days" => "Wallet age",
+        _ => "Activity for its age",
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::Utc;
 
+    pub(crate) fn wallet(name: &str, suspicious: bool) -> WalletFeatures {
+        let (e, f, c, i, b, a, m) = if suspicious {
+            (0.3, 0.95, 0.9, 60.0, 3.5, 5, 0.95)
+        } else {
+            (3.2, 0.1, 0.2, 5000.0, 0.8, 365, 0.15)
+        };
+        WalletFeatures {
+            wallet_address: name.into(),
+            tx_timing_entropy: e,
+            funding_source_similarity: f,
+            contract_interaction_overlap: c,
+            avg_tx_interval: i,
+            burstiness_score: b,
+            wallet_age_days: a,
+            activity_mismatch: m,
+            computed_at: Utc::now(),
+        }
+    }
+
     #[test]
-    fn test_anomaly_detection() {
-        let detector = AnomalyDetector::new(0.7);
+    fn only_the_suspicious_side_counts() {
+        let all = [wallet("bot", true), wallet("person", false)];
+        let b = Baseline::fit(&all);
+        assert!(b.anomaly_score(&all[0]) > 0.4);
+        assert_eq!(b.anomaly_score(&all[1]), 0.0);
+        assert!(b.unusual(&all[1]).is_empty());
+    }
 
-        let features = vec![
-            WalletFeatures {
-                wallet_address: "0xA".to_string(),
-                tx_timing_entropy: 0.5,
-                funding_source_similarity: 0.9,
-                contract_interaction_overlap: 0.8,
-                avg_tx_interval: 100.0,
-                burstiness_score: 2.0,
-                wallet_age_days: 10,
-                activity_mismatch: 0.9,
-                computed_at: Utc::now(),
-            },
-            WalletFeatures {
-                wallet_address: "0xB".to_string(),
-                tx_timing_entropy: 3.5,
-                funding_source_similarity: 0.1,
-                contract_interaction_overlap: 0.2,
-                avg_tx_interval: 10000.0,
-                burstiness_score: 0.5,
-                wallet_age_days: 365,
-                activity_mismatch: 0.1,
-                computed_at: Utc::now(),
-            },
-        ];
-
-        let scores = detector.detect_anomalies(&features);
-        assert_eq!(scores.len(), 2);
-        assert!(scores.get("0xA").unwrap() > scores.get("0xB").unwrap());
+    #[test]
+    fn identical_wallets_are_not_unusual() {
+        let all = [wallet("a", true), wallet("b", true)];
+        assert_eq!(Baseline::fit(&all).anomaly_score(&all[0]), 0.0);
     }
 }
