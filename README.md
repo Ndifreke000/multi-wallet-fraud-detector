@@ -1,4 +1,4 @@
-# Fake account finder
+# Wallet Twins: finding one person behind many wallets
 
 Finds wallets on the Linea network that are probably run by one person or one script, gives each wallet a risk score from 0 to 100, and says why in plain English.
 
